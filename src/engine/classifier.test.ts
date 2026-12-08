@@ -1,0 +1,79 @@
+import { describe, expect, it } from 'vitest';
+import { Chess } from 'chess.js';
+import { classifyMove, computeAccuracyPercent, scoreToWinPercent } from './classifier.js';
+
+describe('scoreToWinPercent', () => {
+  it('returns 50% at 0 cp', () => {
+    expect(scoreToWinPercent({ type: 'cp', value: 0 })).toBe(50);
+  });
+
+  it('returns 100% for positive mate and 0% for negative mate', () => {
+    expect(scoreToWinPercent({ type: 'mate', value: 3 })).toBe(100);
+    expect(scoreToWinPercent({ type: 'mate', value: -2 })).toBe(0);
+  });
+});
+
+describe('classifyMove', () => {
+  it('marks opening book moves as book', () => {
+    const c = new Chess();
+    const fenBefore = c.fen();
+    c.move('e4');
+    const fenAfter = c.fen();
+
+    const result = classifyMove({
+      fenBefore,
+      fenAfter,
+      playedUci: 'e2e4',
+      playedSan: 'e4',
+      isBook: true,
+      linesBefore: [
+        { multipv: 1, score: { type: 'cp', value: 25 }, winPercentWhite: 52.3, evalDisplay: '+0.25', pvUci: ['e2e4'], pvSan: ['e4'] },
+      ],
+      linesAfter: [
+        { multipv: 1, score: { type: 'cp', value: 25 }, winPercentWhite: 52.3, evalDisplay: '+0.25', pvUci: ['e7e5'], pvSan: ['e5'] },
+      ],
+    });
+
+    expect(result.classification).toBe('book');
+  });
+
+  it('marks huge win% drops as blunder and reports best move', () => {
+    const c = new Chess();
+    c.move('e4');
+    c.move('e5');
+    c.move('Qh5');
+    const fenBefore = c.fen();
+    c.move('g6'); // allows Qxe5+ winning rook? Wait, let's test pure eval drop
+    const fenAfter = c.fen();
+
+    const result = classifyMove({
+      fenBefore,
+      fenAfter,
+      playedUci: 'g7g6',
+      playedSan: 'g6',
+      linesBefore: [
+        { multipv: 1, score: { type: 'cp', value: 20 }, winPercentWhite: 51.8, evalDisplay: '+0.20', pvUci: ['b8c6'], pvSan: ['Nc6'] },
+      ],
+      linesAfter: [
+        { multipv: 1, score: { type: 'cp', value: 450 }, winPercentWhite: 83.9, evalDisplay: '+4.50', pvUci: ['h5e5'], pvSan: ['Qxe5+'] },
+      ],
+    });
+
+    expect(result.classification).toBe('blunder');
+    expect(result.bestMoveSan).toBe('Nc6');
+    expect(result.bestMoveUci).toBe('b8c6');
+  });
+});
+
+describe('computeAccuracyPercent', () => {
+  it('returns 100 for zero losses', () => {
+    expect(computeAccuracyPercent([0, 0, 0])).toBe(100);
+  });
+
+  it('drops accuracy when losses increase', () => {
+    const good = computeAccuracyPercent([1, 2, 0.5]);
+    const bad = computeAccuracyPercent([15, 25, 30]);
+    expect(good).toBeGreaterThan(85);
+    expect(bad).toBeLessThan(50);
+  });
+});
