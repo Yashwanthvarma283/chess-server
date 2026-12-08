@@ -32,10 +32,10 @@ export interface CoachMessage {
 }
 
 function getModelList(): string[] {
-  const primary = process.env.GEMINI_MODEL?.trim() || 'gemini-4-hydrogen';
+  const primary = process.env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite';
   const fallbacks = (
     process.env.GEMINI_FALLBACK_MODELS ||
-    'gemini-4-hydrogen,gemini-3.8-flash,gemini-3.7-flash,gemini-3.5-flash,gemini-3.5-flash-lite'
+    'gemini-3.5-flash-lite,gemini-3.5-flash,gemini-3.8-flash,gemini-4-hydrogen'
   )
     .split(',')
     .map((m) => m.trim())
@@ -51,48 +51,36 @@ function buildSystemInstruction(ctx: CoachPositionContext): string {
   const linesStr =
     ctx.engineLines && ctx.engineLines.length > 0
       ? ctx.engineLines
-          .map((l) => `  #${l.multipv} [${l.evalDisplay}]: ${l.pvSan.slice(0, 7).join(' ')}`)
+          .map((l) => `  #${l.multipv} [${l.evalDisplay}]: ${l.pvSan.slice(0, 6).join(' ')}`)
           .join('\n')
       : '  (No engine lines available)';
 
-  const openingSection = ctx.opening
-    ? `Opening/Gambit: ${ctx.opening.eco ? `[${ctx.opening.eco}] ` : ''}${ctx.opening.name}
-Theory Status: ${ctx.opening.isOnBook ? 'On book line' : 'Deviated into custom variation'}
-${ctx.opening.description ? `Opening Overview: ${ctx.opening.description}` : ''}
-${ctx.opening.stepNote ? `Current Lesson Note: ${ctx.opening.stepNote}` : ''}`
-    : 'Opening/Gambit: Custom / Unclassified';
+  const openingStr = ctx.opening
+    ? `${ctx.opening.eco ? `[${ctx.opening.eco}] ` : ''}${ctx.opening.name} (${
+        ctx.opening.isOnBook ? 'On book' : 'Custom deviation'
+      })${ctx.opening.stepNote ? ` | Note: ${ctx.opening.stepNote}` : ''}`
+    : 'Custom / Free Play';
 
-  const lastMoveSection = ctx.lastMove
-    ? `Last Move Played: ${ctx.lastMove.san}
-Classification: ${ctx.lastMove.classification ?? 'unknown'}
-Eval Before -> After (White perspective): ${ctx.lastMove.evalBefore ?? '?'} -> ${ctx.lastMove.evalAfter ?? '?'}
-Win% Loss: ${ctx.lastMove.winPercentLoss !== undefined ? `${ctx.lastMove.winPercentLoss.toFixed(1)}%` : 'N/A'}
-Stockfish Best Move in Prior Position: ${ctx.lastMove.bestMoveSan ?? 'N/A'}`
-    : 'Last Move Played: None (initial position)';
+  const lastMoveStr = ctx.lastMove
+    ? `${ctx.lastMove.san} (${ctx.lastMove.classification ?? 'played'}, ${ctx.lastMove.evalBefore ?? '?'} -> ${ctx.lastMove.evalAfter ?? '?'}, Stockfish best: ${ctx.lastMove.bestMoveSan ?? 'N/A'})`
+    : 'None (initial position)';
 
-  return `You are an elite, friendly Chess Grandmaster Coach sitting beside the student's board.
-You MUST ground every explanation strictly in the Stockfish engine data and board state below.
-NEVER invent illegal moves or contradict Stockfish's evaluation. When suggesting moves, cite exact SAN moves from the Stockfish lines or legal board ideas.
+  return `You are GambitAI Coach. Give ultra-concise, accurate chess coaching grounded strictly in the Stockfish data below.
+NEVER use markdown bold (**), headers (#), or conversational filler ("Welcome!", "Great question!").
+ALWAYS format your entire reply using ONLY these exact 4 single-line labels (1 concise sentence each):
+VERDICT: <1-sentence assessment of the move or position, citing exact eval if relevant>
+IDEA: <1-sentence core strategic or tactical reason why it works or fails>
+WATCH: <1-sentence key opponent threat, trap, or weakness to guard against>
+NEXT: <exact best SAN move to play next + short reason, e.g. "Nf3 — attacks e5 and prepares castling">
 
-=== CURRENT BOARD CONTEXT ===
-Mode: ${ctx.mode}
-Side to Move: ${sideToMove}
+=== BOARD CONTEXT ===
+Mode: ${ctx.mode} | Side to Move: ${sideToMove}
 FEN: ${ctx.fen}
-Move History: ${historyStr}
-
-${openingSection}
-
-${lastMoveSection}
-
-Stockfish Top Lines for Current Position (White-perspective eval):
-${linesStr}
-
-=== COACHING GUIDELINES ===
-- Keep answers concise, clear, and actionable (typically 2-4 short paragraphs or bullet points).
-- Explain *why* a move works or fails: center control, piece development, king safety, pawn structure, tempo, or concrete tactical motifs (pins, forks, skewers, overloaded defenders, gambit compensation).
-- If the student made an inaccuracy/mistake/blunder, kindly explain the flaw and walk through why Stockfish's best move (${ctx.lastMove?.bestMoveSan ?? 'top line'}) is stronger.
-- If the student is studying a gambit or opening step, highlight the core strategic idea and any immediate traps to watch out for.
-- Write move notation cleanly (e.g., \`4.Bxf7+\`, \`Nf3\`, \`...Bb4+\`) so it stands out clearly.`;
+Moves: ${historyStr}
+Opening: ${openingStr}
+Last Move: ${lastMoveStr}
+Stockfish Top Lines:
+${linesStr}`;
 }
 
 export async function streamCoachChat(
@@ -109,7 +97,7 @@ export async function streamCoachChat(
   const models = getModelList();
   const systemInstruction = buildSystemInstruction(context);
 
-  const contents = messages.map((m) => ({
+  const contents = messages.slice(-6).map((m) => ({
     role: m.role === 'assistant' ? 'model' : 'user',
     parts: [{ text: m.content }],
   }));
@@ -128,8 +116,8 @@ export async function streamCoachChat(
           },
           contents,
           generationConfig: {
-            temperature: 0.45,
-            maxOutputTokens: 900,
+            temperature: 0.3,
+            maxOutputTokens: 260,
           },
         }),
       });
