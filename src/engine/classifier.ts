@@ -257,13 +257,13 @@ export function selectMoveForSkill(
     return topUci;
   }
 
-  // Always take forced mates (mate-in-2 at low skill, any winning mate at skill >= 6)
+  // Spot forced mates appropriate for strength level (mate-in-1 at Beginner, <=2 at Casual, any at Intermediate+)
   const isTopWinningMate =
     top.score.type === 'mate' &&
     ((turn === 'w' && top.score.value > 0) || (turn === 'b' && top.score.value < 0));
   if (isTopWinningMate) {
     const mateIn = Math.abs(top.score.value);
-    if (mateIn <= 2 || skillLevel >= 6) {
+    if (mateIn === 1 || (mateIn <= 2 && skillLevel >= 4) || skillLevel >= 8) {
       return topUci;
     }
   }
@@ -273,14 +273,14 @@ export function selectMoveForSkill(
 
   const profile =
     skillLevel <= 2
-      ? { maxWinLoss: 14, bestProb: 0.28, targetLoss: 5.5 }
+      ? { minLoss: 2.0, maxWinLoss: 18, bestProb: 0.1, targetLoss: 10.5 }
       : skillLevel <= 5
-        ? { maxWinLoss: 10, bestProb: 0.42, targetLoss: 3.8 }
+        ? { minLoss: 1.5, maxWinLoss: 13, bestProb: 0.2, targetLoss: 7.2 }
         : skillLevel <= 9
-          ? { maxWinLoss: 6.5, bestProb: 0.58, targetLoss: 2.2 }
+          ? { minLoss: 0.8, maxWinLoss: 9, bestProb: 0.35, targetLoss: 4.4 }
           : skillLevel <= 14
-            ? { maxWinLoss: 3.5, bestProb: 0.75, targetLoss: 1.2 }
-            : { maxWinLoss: 1.8, bestProb: 0.88, targetLoss: 0.5 };
+            ? { minLoss: 0.3, maxWinLoss: 5.5, bestProb: 0.55, targetLoss: 2.6 }
+            : { minLoss: 0, maxWinLoss: 2.8, bestProb: 0.78, targetLoss: 1.1 };
 
   // Keep only candidates that don't allow mate against us (when #1 doesn't) and stay within maxWinLoss
   const isLosingMate = (l: EngineLine) =>
@@ -297,8 +297,13 @@ export function selectMoveForSkill(
     return topUci;
   }
 
-  // Weight safe alternates toward the skill's target Win% loss
-  const weights = safeAlternates.map((l) => {
+  const spreadAlternates = safeAlternates.filter(
+    (l) => Math.max(0, topWin - moverWin(l)) >= profile.minLoss,
+  );
+  const pool = spreadAlternates.length > 0 ? spreadAlternates : safeAlternates;
+
+  // Weight pool toward the skill's target Win% loss
+  const weights = pool.map((l) => {
     const loss = Math.max(0, topWin - moverWin(l));
     const dist = Math.abs(loss - profile.targetLoss);
     return 1 / (0.4 + dist);
@@ -306,10 +311,10 @@ export function selectMoveForSkill(
 
   const totalWeight = weights.reduce((a, b) => a + b, 0);
   let pick = rng() * totalWeight;
-  for (let i = 0; i < safeAlternates.length; i++) {
+  for (let i = 0; i < pool.length; i++) {
     pick -= weights[i];
-    if (pick <= 0) return safeAlternates[i].pvUci[0];
+    if (pick <= 0) return pool[i].pvUci[0];
   }
 
-  return safeAlternates[0].pvUci[0];
+  return pool[0].pvUci[0];
 }

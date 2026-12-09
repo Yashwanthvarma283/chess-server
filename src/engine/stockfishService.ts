@@ -361,9 +361,11 @@ class StockfishService {
       throw new Error('Game is already over');
     }
 
-    const skillLevel = Math.max(0, Math.min(20, opts?.skillLevel ?? 10));
-    const calibratedDepth = opts?.depth ?? Math.max(6, Math.min(14, 6 + Math.floor(skillLevel * 0.4)));
-    const multiPV = skillLevel >= 19 ? 1 : 5;
+    const skillLevel = Math.max(0, Math.min(20, opts?.skillLevel ?? 8));
+    const calibratedDepth =
+      opts?.depth ??
+      (skillLevel >= 19 ? 14 : Math.max(5, Math.min(12, 5 + Math.floor(skillLevel * 0.45))));
+    const multiPV = skillLevel >= 19 ? 1 : 14;
 
     const analysis = await this.analyzePosition(fen, {
       depth: calibratedDepth,

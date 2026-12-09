@@ -97,4 +97,17 @@ describe('selectMoveForSkill', () => {
     const picked = selectMoveForSkill(lines, 'w', 4, () => 0.85);
     expect(picked).toBe('d2d4');
   });
+
+  it('targets imperfect non-best moves for Beginner (~60% accuracy) while avoiding blunders', () => {
+    const lines = [
+      { multipv: 1, score: { type: 'cp' as const, value: 120 }, winPercentWhite: 60.9, evalDisplay: '+1.20', pvUci: ['e2e4'], pvSan: ['e4'] },
+      { multipv: 2, score: { type: 'cp' as const, value: 115 }, winPercentWhite: 60.5, evalDisplay: '+1.15', pvUci: ['d2d4'], pvSan: ['d4'] },
+      { multipv: 3, score: { type: 'cp' as const, value: 20 }, winPercentWhite: 51.8, evalDisplay: '+0.20', pvUci: ['g1f3'], pvSan: ['Nf3'] },
+      { multipv: 4, score: { type: 'cp' as const, value: 0 }, winPercentWhite: 50.0, evalDisplay: '0.00', pvUci: ['c2c4'], pvSan: ['c4'] },
+      { multipv: 5, score: { type: 'cp' as const, value: -700 }, winPercentWhite: 7.0, evalDisplay: '-7.00', pvUci: ['f2f4'], pvSan: ['f4'] },
+    ];
+    // At skillLevel=1 with rng=0.5 (> 0.10 bestProb), Beginner should choose g1f3/c2c4 near targetLoss ~10.5 rather than #1 or blunder f2f4
+    const picked = selectMoveForSkill(lines, 'w', 1, () => 0.5);
+    expect(['g1f3', 'c2c4']).toContain(picked);
+  });
 });
