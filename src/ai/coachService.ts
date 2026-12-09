@@ -2,8 +2,10 @@ export interface CoachPositionContext {
   mode: 'learn' | 'practice' | 'sandbox' | 'review' | 'multiplayer';
   fen: string;
   turn: 'w' | 'b';
+  userColor?: 'w' | 'b';
   moveHistorySan: string[];
   legalMovesSan?: string[];
+  opponentLegalMovesSan?: string[];
   isEditor?: boolean;
   opening?: {
     eco: string;
@@ -48,6 +50,10 @@ function getModelList(): string[] {
 
 function buildSystemInstruction(ctx: CoachPositionContext, isAutoMoveFeedback: boolean): string {
   const sideToMove = ctx.turn === 'w' ? 'White' : 'Black';
+  const myColor = ctx.userColor ?? 'w';
+  const oppColor = myColor === 'w' ? 'b' : 'w';
+  const mySideLabel = myColor === 'w' ? 'White' : 'Black';
+  const oppSideLabel = oppColor === 'w' ? 'White' : 'Black';
   const historyStr = ctx.moveHistorySan.length > 0 ? ctx.moveHistorySan.join(' ') : '(Starting position)';
 
   const linesStr =
@@ -72,11 +78,18 @@ function buildSystemInstruction(ctx: CoachPositionContext, isAutoMoveFeedback: b
       ? ctx.legalMovesSan.join(', ')
       : '(Check current FEN)';
 
+  const oppTurnLabel = ctx.turn === 'w' ? 'Black' : 'White';
+  const oppLegalStr =
+    ctx.opponentLegalMovesSan && ctx.opponentLegalMovesSan.length > 0
+      ? `\nHypothetical ${oppTurnLabel} Moves (if ${oppTurnLabel} plays next): ${ctx.opponentLegalMovesSan.join(', ')}`
+      : '';
+
   const contextBlock = `=== BOARD CONTEXT ===
 Mode: ${ctx.mode}${ctx.isEditor ? ' (Board Editor)' : ''} | Side to Move: ${sideToMove}
+User Plays: ${mySideLabel} (GREEN lines = ${mySideLabel} control) | Opponent: ${oppSideLabel} (RED lines = ${oppSideLabel} control)
 FEN: ${ctx.fen}
 Moves: ${historyStr}
-Legal Moves (${sideToMove}): ${legalStr}
+Legal Moves (${sideToMove}): ${legalStr}${oppLegalStr}
 Opening: ${openingStr}
 Last Move: ${lastMoveStr}
 Top Engine Lines:
@@ -94,14 +107,16 @@ NEXT: <exact best SAN move to play next + short reason, e.g. "Nf3 — attacks e5
 ${contextBlock}`;
   }
 
-  return `You are a knowledgeable, helpful Chess Coach with FULL DIRECT CONTROL over the chessboard.
+  return `You are a knowledgeable, helpful Chess Coach with FULL DIRECT CONTROL over the chessboard and visual control lines.
 Answer ANY question the user asks directly, clearly, and completely — whether about chess positions, openings, gambits, rules, tactics, or anything else.
 Write in plain, clean text (avoid markdown ** or ### headings; use short paragraphs or simple "-" bullet points).
 
-=== BOARD CONTROL PROTOCOL ===
-Whenever the user asks you to move a piece, play a move, play a line/variation, undo/go back, step forward, reset, flip the board, or modify pieces/turn/FEN, you MUST emit one or more [[ACTION:...]] tags BEFORE your text explanation so the app executes it on the board immediately:
-- Play one legal move (for the current side to move): [[ACTION:{"type":"PLAY_MOVE","move":"d4"}]] (must be a legal move from Legal Moves or Top Engine Lines)
+=== BOARD CONTROL & VISUAL LINES PROTOCOL ===
+Whenever the user asks you to move a piece, test a "what if" move, explain threats/control/a position, undo/go back, step forward, reset, flip the board, or modify pieces/turn/FEN, you MUST emit one or more [[ACTION:...]] tags BEFORE your text explanation so the app executes them on the board immediately:
+- Play one move: [[ACTION:{"type":"PLAY_MOVE","move":"Qd4","side":"${oppColor}"}]] ("side" is optional "w" or "b"; ALWAYS set "side" when testing an opponent or hypothetical "what if" move)
 - Play a sequence of moves: [[ACTION:{"type":"PLAY_MOVES","moves":["e4","e5","Nf3"]}]]
+- Show computed Green & Red control lines on the board: [[ACTION:{"type":"SHOW_CONTROL_LINES","focusSquares":["d4"]}]] (Green = squares/rays under User/${mySideLabel} control; Red = squares/rays under Opponent/${oppSideLabel} control. Include "focusSquares" around key pieces/squares you are explaining, or omit "focusSquares" to show overall position control lines)
+- Draw custom tactical Green & Red arrows: [[ACTION:{"type":"DRAW_LINES","green":[{"from":"f3","to":"d4"}],"red":[{"from":"d4","to":"f2"}]}]] (only valid [a-h][1-8] squares; Green = User control/replies, Red = Opponent control/threats)
 - Go back / undo N moves: [[ACTION:{"type":"GO_BACK","steps":1}]]
 - Step forward N moves: [[ACTION:{"type":"GO_FORWARD","steps":1}]]
 - Reset board: [[ACTION:{"type":"RESET_BOARD"}]]
@@ -114,7 +129,11 @@ Whenever the user asks you to move a piece, play a move, play a line/variation, 
 - Load FEN (Board Editor): [[ACTION:{"type":"LOAD_FEN","fen":"..."}]]`
       : ''
   }
-If the user says things like "move d4", "play Nf3", "castle", "make your move", or "play the best move", ALWAYS emit [[ACTION:{"type":"PLAY_MOVE","move":"..."}]] with the exact SAN move! Do NOT emit [[ACTION:...]] when the user is only asking a question without requesting a board change.
+
+RULES FOR EXPLANATIONS & "WHAT IF" QUESTIONS:
+1. If the user asks "what if the opponent plays Qd4" (or any hypothetical move): FIRST emit [[ACTION:{"type":"PLAY_MOVE","move":"Qd4","side":"${oppColor}"}]] to move that piece onto the board, THEN emit [[ACTION:{"type":"SHOW_CONTROL_LINES","focusSquares":["d4"]}]] (replacing d4 with the destination square) and optionally [[ACTION:{"type":"DRAW_LINES",...}]] so the red & green lines appear while you explain!
+2. Whenever explaining control, threats, plans, traps, or why a move works/fails, ALWAYS emit [[ACTION:{"type":"SHOW_CONTROL_LINES",...}]] (with focusSquares or full board) and clearly explain what the Green lines (under your control) and Red lines (under opponent's control) show.
+3. For simple move-only requests (e.g. "move d4", "reset board"), emit the board move action without cluttering the board with lines unless an explanation was asked.
 
 ${contextBlock}`;
 }
