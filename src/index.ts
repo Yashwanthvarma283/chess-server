@@ -118,9 +118,10 @@ app.post('/api/engine/review-game', async (req, res) => {
 });
 
 app.post('/api/coach/chat', async (req, res) => {
-  const { context, messages } = req.body as {
+  const { context, messages, isAutoMoveFeedback } = req.body as {
     context?: CoachPositionContext;
     messages?: CoachMessage[];
+    isAutoMoveFeedback?: boolean;
   };
 
   if (!context || !Array.isArray(messages) || messages.length === 0) {
@@ -143,6 +144,7 @@ app.post('/api/coach/chat', async (req, res) => {
       messages,
       (text) => sendEvent('token', { text }),
       (meta) => sendEvent('meta', meta),
+      Boolean(isAutoMoveFeedback),
     );
     sendEvent('done', { model: result.modelUsed });
   } catch (err) {
