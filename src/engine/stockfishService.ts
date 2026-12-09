@@ -8,6 +8,7 @@ import {
   computeAccuracyPercent,
   formatScoreDisplay,
   scoreToWinPercent,
+  selectMoveForSkill,
   type EngineLine,
   type EngineScore,
   type MoveEvalResult,
@@ -361,52 +362,34 @@ class StockfishService {
     }
 
     const skillLevel = Math.max(0, Math.min(20, opts?.skillLevel ?? 10));
-    const movetimeMs = Math.max(100, Math.min(5000, opts?.movetimeMs ?? 500));
+    const calibratedDepth = opts?.depth ?? Math.max(6, Math.min(14, 6 + Math.floor(skillLevel * 0.4)));
+    const multiPV = skillLevel >= 19 ? 1 : 5;
 
-    return this.enqueue(async () => {
-      await this.ensureRunning();
-
-      return new Promise<{ moveUci: string; moveSan: string; fenAfter: string }>((resolve, reject) => {
-        const timeout = setTimeout(() => {
-          this.lineListeners.delete(onLine);
-          reject(new Error('Engine move timed out'));
-        }, 15000);
-
-        const onLine = (line: string) => {
-          if (line.startsWith('bestmove ')) {
-            clearTimeout(timeout);
-            this.lineListeners.delete(onLine);
-            const parts = line.split(/\s+/);
-            const moveUci = parts[1];
-            if (!moveUci || moveUci === '(none)') {
-              reject(new Error('No legal move returned by Stockfish'));
-              return;
-            }
-            const c = new Chess(fen);
-            const m = c.move({
-              from: moveUci.slice(0, 2),
-              to: moveUci.slice(2, 4),
-              promotion: moveUci[4],
-            });
-            resolve({
-              moveUci,
-              moveSan: m.san,
-              fenAfter: c.fen(),
-            });
-          }
-        };
-
-        this.lineListeners.add(onLine);
-        this.send(`setoption name Skill Level value ${skillLevel}`);
-        this.send('setoption name MultiPV value 1');
-        this.send(`position fen ${fen}`);
-        if (opts?.depth) {
-          this.send(`go depth ${opts.depth}`);
-        } else {
-          this.send(`go movetime ${movetimeMs}`);
-        }
-      });
+    const analysis = await this.analyzePosition(fen, {
+      depth: calibratedDepth,
+      multiPV,
+      movetimeMs: opts?.movetimeMs,
     });
+
+    const selectedUci =
+      selectMoveForSkill(analysis.lines, chess.turn(), skillLevel) || analysis.bestMoveUci;
+
+    if (!selectedUci) {
+      throw new Error('No legal move returned by Stockfish');
+    }
+
+    const c = new Chess(fen);
+    const m = c.move({
+      from: selectedUci.slice(0, 2),
+      to: selectedUci.slice(2, 4),
+      promotion: selectedUci[4],
+    });
+
+    return {
+      moveUci: selectedUci,
+      moveSan: m.san,
+      fenAfter: c.fen(),
+    };
   }
 
   public async reviewGame(

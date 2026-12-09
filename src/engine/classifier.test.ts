@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { Chess } from 'chess.js';
-import { classifyMove, computeAccuracyPercent, scoreToWinPercent } from './classifier.js';
+import { classifyMove, computeAccuracyPercent, scoreToWinPercent, selectMoveForSkill } from './classifier.js';
 
 describe('scoreToWinPercent', () => {
   it('returns 50% at 0 cp', () => {
@@ -75,5 +75,26 @@ describe('computeAccuracyPercent', () => {
     const bad = computeAccuracyPercent([15, 25, 30]);
     expect(good).toBeGreaterThan(85);
     expect(bad).toBeLessThan(50);
+  });
+});
+
+describe('selectMoveForSkill', () => {
+  it('picks top move at grandmaster skill and always takes forced mate', () => {
+    const lines = [
+      { multipv: 1, score: { type: 'mate' as const, value: 2 }, winPercentWhite: 100, evalDisplay: '+M2', pvUci: ['d8h4'], pvSan: ['Qh4'] },
+      { multipv: 2, score: { type: 'cp' as const, value: 50 }, winPercentWhite: 55, evalDisplay: '+0.50', pvUci: ['g8f6'], pvSan: ['Nf6'] },
+    ];
+    expect(selectMoveForSkill(lines, 'w', 1, () => 0.99)).toBe('d8h4');
+    expect(selectMoveForSkill(lines, 'w', 20, () => 0.99)).toBe('d8h4');
+  });
+
+  it('avoids big blunders and picks safe alternative moves at lower skill', () => {
+    const lines = [
+      { multipv: 1, score: { type: 'cp' as const, value: 40 }, winPercentWhite: 53.7, evalDisplay: '+0.40', pvUci: ['e2e4'], pvSan: ['e4'] },
+      { multipv: 2, score: { type: 'cp' as const, value: 10 }, winPercentWhite: 50.9, evalDisplay: '+0.10', pvUci: ['d2d4'], pvSan: ['d4'] },
+      { multipv: 3, score: { type: 'cp' as const, value: -600 }, winPercentWhite: 10.0, evalDisplay: '-6.00', pvUci: ['f2f3'], pvSan: ['f3'] },
+    ];
+    const picked = selectMoveForSkill(lines, 'w', 4, () => 0.85);
+    expect(picked).toBe('d2d4');
   });
 });

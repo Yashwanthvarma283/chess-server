@@ -237,3 +237,79 @@ export function computeAccuracyPercent(winLosses: number[]): number {
   const avg = scores.reduce((a, b) => a + b, 0) / scores.length;
   return Math.round(avg * 10) / 10;
 }
+
+/**
+ * Select a move from MultiPV candidates calibrated to skillLevel (0..20)
+ * so bot accuracy matches its strength while avoiding huge blunders and taking winning mates.
+ */
+export function selectMoveForSkill(
+  lines: EngineLine[],
+  turn: 'w' | 'b',
+  skillLevel: number,
+  rng: () => number = Math.random,
+): string {
+  const valid = lines.filter((l) => l.pvUci.length > 0);
+  if (valid.length === 0) return '';
+
+  const top = valid[0];
+  const topUci = top.pvUci[0];
+  if (valid.length === 1 || skillLevel >= 19) {
+    return topUci;
+  }
+
+  // Always take forced mates (mate-in-2 at low skill, any winning mate at skill >= 6)
+  const isTopWinningMate =
+    top.score.type === 'mate' &&
+    ((turn === 'w' && top.score.value > 0) || (turn === 'b' && top.score.value < 0));
+  if (isTopWinningMate) {
+    const mateIn = Math.abs(top.score.value);
+    if (mateIn <= 2 || skillLevel >= 6) {
+      return topUci;
+    }
+  }
+
+  const moverWin = (l: EngineLine) => (turn === 'w' ? l.winPercentWhite : 100 - l.winPercentWhite);
+  const topWin = moverWin(top);
+
+  const profile =
+    skillLevel <= 2
+      ? { maxWinLoss: 14, bestProb: 0.28, targetLoss: 5.5 }
+      : skillLevel <= 5
+        ? { maxWinLoss: 10, bestProb: 0.42, targetLoss: 3.8 }
+        : skillLevel <= 9
+          ? { maxWinLoss: 6.5, bestProb: 0.58, targetLoss: 2.2 }
+          : skillLevel <= 14
+            ? { maxWinLoss: 3.5, bestProb: 0.75, targetLoss: 1.2 }
+            : { maxWinLoss: 1.8, bestProb: 0.88, targetLoss: 0.5 };
+
+  // Keep only candidates that don't allow mate against us (when #1 doesn't) and stay within maxWinLoss
+  const isLosingMate = (l: EngineLine) =>
+    l.score.type === 'mate' &&
+    ((turn === 'w' && l.score.value < 0) || (turn === 'b' && l.score.value > 0));
+
+  const safeAlternates = valid.slice(1).filter((l) => {
+    if (isLosingMate(l) && !isLosingMate(top)) return false;
+    const loss = Math.max(0, topWin - moverWin(l));
+    return loss <= profile.maxWinLoss;
+  });
+
+  if (safeAlternates.length === 0 || rng() < profile.bestProb) {
+    return topUci;
+  }
+
+  // Weight safe alternates toward the skill's target Win% loss
+  const weights = safeAlternates.map((l) => {
+    const loss = Math.max(0, topWin - moverWin(l));
+    const dist = Math.abs(loss - profile.targetLoss);
+    return 1 / (0.4 + dist);
+  });
+
+  const totalWeight = weights.reduce((a, b) => a + b, 0);
+  let pick = rng() * totalWeight;
+  for (let i = 0; i < safeAlternates.length; i++) {
+    pick -= weights[i];
+    if (pick <= 0) return safeAlternates[i].pvUci[0];
+  }
+
+  return safeAlternates[0].pvUci[0];
+}
