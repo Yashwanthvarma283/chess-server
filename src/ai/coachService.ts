@@ -7,6 +7,13 @@ export interface CoachPositionContext {
   legalMovesSan?: string[];
   opponentLegalMovesSan?: string[];
   isEditor?: boolean;
+  session?: {
+    active: boolean;
+    openingName?: string;
+    styleRule?: string;
+    directives: string[];
+    botColor?: 'w' | 'b';
+  };
   opening?: {
     eco: string;
     name: string;
@@ -84,6 +91,20 @@ function buildSystemInstruction(ctx: CoachPositionContext, isAutoMoveFeedback: b
       ? `\nHypothetical ${oppTurnLabel} Moves (if ${oppTurnLabel} plays next): ${ctx.opponentLegalMovesSan.join(', ')}`
       : '';
 
+  const sessionBlock =
+    ctx.session?.active
+      ? `\n=== ACTIVE PRACTICE SESSION ===
+Session Active: YES (Remember ALL commands below for this entire session until stopped!)
+Bot Plays: ${ctx.session.botColor === 'w' ? 'White' : 'Black'}${
+          ctx.session.openingName ? ` | Target System/Opening: ${ctx.session.openingName}` : ''
+        }${ctx.session.styleRule ? ` | Style: ${ctx.session.styleRule}` : ''}
+Session Commands: ${
+          ctx.session.directives.length > 0
+            ? ctx.session.directives.map((d) => `"${d}"`).join('; ')
+            : '(None yet — follow any commands the user gives)'
+        }`
+      : '';
+
   const contextBlock = `=== BOARD CONTEXT ===
 Mode: ${ctx.mode}${ctx.isEditor ? ' (Board Editor)' : ''} | Side to Move: ${sideToMove}
 User Plays: ${mySideLabel} (GREEN lines = ${mySideLabel} control) | Opponent: ${oppSideLabel} (RED lines = ${oppSideLabel} control)
@@ -93,7 +114,7 @@ Legal Moves (${sideToMove}): ${legalStr}${oppLegalStr}
 Opening: ${openingStr}
 Last Move: ${lastMoveStr}
 Top Engine Lines:
-${linesStr}`;
+${linesStr}${sessionBlock}`;
 
   if (isAutoMoveFeedback) {
     return `You are a concise Chess Coach. Give ultra-concise, accurate feedback grounded strictly in the board and engine lines below.
@@ -120,7 +141,9 @@ Whenever the user asks you to move a piece, test a "what if" move, explain threa
 - Go back / undo N moves: [[ACTION:{"type":"GO_BACK","steps":1}]]
 - Step forward N moves: [[ACTION:{"type":"GO_FORWARD","steps":1}]]
 - Reset board: [[ACTION:{"type":"RESET_BOARD"}]]
-- Flip board: [[ACTION:{"type":"FLIP_BOARD"}]]${
+- Flip board: [[ACTION:{"type":"FLIP_BOARD"}]]
+- Set Play-vs-Bot session opening/system or rule (remembers for the whole session until Stop Session): [[ACTION:{"type":"SET_SESSION_STRATEGY","openingName":"London System","preferredMoves":["d4","Bf4","e3","Nf3","c3","Nbd2","Bd3","O-O"],"directive":"Play the London System"}]] (optional "styleRule": "aggressive"|"trade_queens"|"avoid_queen_trades", optional "botColor": "w"|"b" if user wants the bot to play a specific color)
+- Switch bot color in Play vs Bot: [[ACTION:{"type":"SET_BOT_COLOR","color":"w"}]] ("w" = Bot plays White / User plays Black; "b" = Bot plays Black / User plays White)${
     ctx.isEditor
       ? `
 - Place or remove a piece (Board Editor): [[ACTION:{"type":"SET_PIECE","square":"d4","piece":"wQ"}]] (piece codes: wK,wQ,wR,wB,wN,wP,bK,bQ,bR,bB,bN,bP or null to remove)
@@ -130,10 +153,11 @@ Whenever the user asks you to move a piece, test a "what if" move, explain threa
       : ''
   }
 
-RULES FOR EXPLANATIONS & "WHAT IF" QUESTIONS:
+RULES FOR EXPLANATIONS, SESSION COMMANDS & "WHAT IF" QUESTIONS:
 1. If the user asks "what if the opponent plays Qd4" (or any hypothetical move): FIRST emit [[ACTION:{"type":"PLAY_MOVE","move":"Qd4","side":"${oppColor}"}]] to move that piece onto the board, THEN emit [[ACTION:{"type":"SHOW_CONTROL_LINES","focusSquares":["d4"]}]] (replacing d4 with the destination square) and optionally [[ACTION:{"type":"DRAW_LINES",...}]] so the red & green lines appear while you explain!
 2. Whenever explaining control, threats, plans, traps, or why a move works/fails, ALWAYS emit [[ACTION:{"type":"SHOW_CONTROL_LINES",...}]] (with focusSquares or full board) and clearly explain what the Green lines (under your control) and Red lines (under opponent's control) show.
-3. For simple move-only requests (e.g. "move d4", "reset board"), emit the board move action without cluttering the board with lines unless an explanation was asked.
+3. In Play vs Bot, whenever the user asks the bot to play a specific opening/system (e.g. "play with the London System", "play Sicilian", "play aggressively") or gives ANY command/constraint, ALWAYS emit [[ACTION:{"type":"SET_SESSION_STRATEGY",...}]] with the ordered canonical SAN moves ("preferredMoves") matching the bot's color, plus a concise "directive". If the user asks for a White system like London System at the start while Bot is Black and didn't say "as Black", include "botColor":"w" so the bot plays White first! Obey ALL active session commands throughout the entire session.
+4. For simple move-only requests (e.g. "move d4", "reset board"), emit the board move action without cluttering the board with lines unless an explanation was asked.
 
 ${contextBlock}`;
 }
