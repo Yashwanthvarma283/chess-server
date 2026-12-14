@@ -42,6 +42,15 @@ export interface CoachPositionContext {
     openingName?: string;
     whiteAccuracy: number;
     blackAccuracy: number;
+    projectedRating?: {
+      white: number;
+      black: number;
+    };
+    phases?: {
+      opening?: { present: boolean; whiteAccuracy?: number; blackAccuracy?: number; whiteGrade?: string; blackGrade?: string };
+      middlegame?: { present: boolean; whiteAccuracy?: number; blackAccuracy?: number; whiteGrade?: string; blackGrade?: string };
+      endgame?: { present: boolean; whiteAccuracy?: number; blackAccuracy?: number; whiteGrade?: string; blackGrade?: string };
+    };
     summary: {
       white: Record<string, number>;
       black: Record<string, number>;
@@ -133,7 +142,21 @@ Session Commands: ${
 Players: ${ctx.gameReview.whitePlayer || 'White'} vs ${ctx.gameReview.blackPlayer || 'Black'}${
         ctx.gameReview.result ? ` | Result: ${ctx.gameReview.result}` : ''
       }${ctx.gameReview.openingName ? ` | Opening: ${ctx.gameReview.openingName}` : ''}
-Accuracy: White ${ctx.gameReview.whiteAccuracy}% | Black ${ctx.gameReview.blackAccuracy}%
+Accuracy: White ${ctx.gameReview.whiteAccuracy}% | Black ${ctx.gameReview.blackAccuracy}%${
+        ctx.gameReview.projectedRating
+          ? `\nProjected Game Rating: White ~${ctx.gameReview.projectedRating.white} | Black ~${ctx.gameReview.projectedRating.black}`
+          : ''
+      }${
+        ctx.gameReview.phases
+          ? `\nPhase Performance: ${(['opening', 'middlegame', 'endgame'] as const)
+              .filter((p) => ctx.gameReview?.phases?.[p]?.present)
+              .map((p) => {
+                const ph = ctx.gameReview!.phases![p]!;
+                return `${p} (W: ${ph.whiteGrade} ${ph.whiteAccuracy}%, B: ${ph.blackGrade} ${ph.blackAccuracy}%)`;
+              })
+              .join(' | ')}`
+          : ''
+      }
 White Move Counts: ${JSON.stringify(ctx.gameReview.summary.white)}
 Black Move Counts: ${JSON.stringify(ctx.gameReview.summary.black)}
 Key Turning Points & Critical Moves:

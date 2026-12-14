@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { Chess } from 'chess.js';
-import { classifyMove, computeAccuracyPercent, scoreToWinPercent, selectMoveForSkill } from './classifier.js';
+import {
+  classifyMove,
+  computeAccuracyPercent,
+  computeProjectedRating,
+  scoreToWinPercent,
+  selectMoveForSkill,
+} from './classifier.js';
 
 describe('scoreToWinPercent', () => {
   it('returns 50% at 0 cp', () => {
@@ -62,6 +68,111 @@ describe('classifyMove', () => {
     expect(result.classification).toBe('blunder');
     expect(result.bestMoveSan).toBe('Nc6');
     expect(result.bestMoveUci).toBe('b8c6');
+  });
+
+  it('does NOT mark defended moves or normal trades as brilliant', () => {
+    // 1. e4 e5 2. Nf3 Nc6 3. Bc4 Nf6 4. Nc3 Bc5 5. O-O (Bishop on c4 is not sacrificed, nor is anything hanging)
+    const c = new Chess();
+    c.move('e4');
+    c.move('e5');
+    c.move('Nf3');
+    c.move('Nc6');
+    c.move('Bc4');
+    c.move('Nf6');
+    c.move('d3');
+    c.move('Na5'); // attacks Bc4, which is defended by b2? Wait, b2->b3 isn't played, let's play Bb3 or test defended knight on f3
+    const c2 = new Chess();
+    c2.move('e4');
+    c2.move('e5');
+    c2.move('Nf3');
+    c2.move('Nc6');
+    c2.move('Bb5');
+    c2.move('a6');
+    const fenBefore = c2.fen();
+    c2.move('Bxc6'); // simple trade, NOT a brilliant sacrifice
+    const fenAfter = c2.fen();
+
+    const tradeResult = classifyMove({
+      fenBefore,
+      fenAfter,
+      playedUci: 'b5c6',
+      playedSan: 'Bxc6',
+      linesBefore: [
+        { multipv: 1, score: { type: 'cp', value: 25 }, winPercentWhite: 52.3, evalDisplay: '+0.25', pvUci: ['b5c6'], pvSan: ['Bxc6'] },
+      ],
+      linesAfter: [
+        { multipv: 1, score: { type: 'cp', value: 25 }, winPercentWhite: 52.3, evalDisplay: '+0.25', pvUci: ['d7c6'], pvSan: ['dxc6'] },
+      ],
+    });
+    expect(tradeResult.classification).toBe('best');
+    expect(tradeResult.winPercentLoss).toBe(0);
+  });
+
+  it('marks genuine winning sacrifices as brilliant', () => {
+    // Fried Liver / Nxf7 sacrifice: 1. e4 e5 2. Nf3 Nc6 3. Bc4 Nf6 4. Ng5 d5 5. exd5 Nxd5 6. Nxf7
+    const c = new Chess();
+    c.move('e4');
+    c.move('e5');
+    c.move('Nf3');
+    c.move('Nc6');
+    c.move('Bc4');
+    c.move('Nf6');
+    c.move('Ng5');
+    c.move('d5');
+    c.move('exd5');
+    c.move('Nxd5');
+    const fenBefore = c.fen();
+    c.move('Nxf7');
+    const fenAfter = c.fen();
+
+    const result = classifyMove({
+      fenBefore,
+      fenAfter,
+      playedUci: 'g5f7',
+      playedSan: 'Nxf7',
+      linesBefore: [
+        { multipv: 1, score: { type: 'cp', value: 180 }, winPercentWhite: 65.9, evalDisplay: '+1.80', pvUci: ['g5f7'], pvSan: ['Nxf7'] },
+      ],
+      linesAfter: [
+        { multipv: 1, score: { type: 'cp', value: 185 }, winPercentWhite: 66.3, evalDisplay: '+1.85', pvUci: ['e8f7'], pvSan: ['Kxf7'] },
+      ],
+    });
+
+    expect(result.classification).toBe('brilliant');
+  });
+
+  it('gives zero winPercentLoss when playing the #1 engine move despite horizon eval noise', () => {
+    const c = new Chess();
+    c.move('e4');
+    const fenBefore = c.fen();
+    c.move('e5');
+    const fenAfter = c.fen();
+
+    const result = classifyMove({
+      fenBefore,
+      fenAfter,
+      playedUci: 'e7e5',
+      playedSan: 'e5',
+      linesBefore: [
+        { multipv: 1, score: { type: 'cp', value: 20 }, winPercentWhite: 51.8, evalDisplay: '+0.20', pvUci: ['e7e5'], pvSan: ['e5'] },
+      ],
+      linesAfter: [
+        // Horizon noise drops Black's win% slightly even though e5 was #1 choice
+        { multipv: 1, score: { type: 'cp', value: 45 }, winPercentWhite: 54.1, evalDisplay: '+0.45', pvUci: ['g1f3'], pvSan: ['Nf3'] },
+      ],
+    });
+
+    expect(result.classification).toBe('best');
+    expect(result.winPercentLoss).toBe(0);
+  });
+});
+
+describe('computeProjectedRating', () => {
+  it('computes higher projected rating for higher accuracy and stronger opponents', () => {
+    const low = computeProjectedRating({ accuracy: 60, playerRating: 1200, opponentRating: 1200, result: 'loss' });
+    const high = computeProjectedRating({ accuracy: 92, playerRating: 1200, opponentRating: 1200, result: 'win' });
+    expect(high).toBeGreaterThan(low);
+    expect(high).toBeGreaterThanOrEqual(1600);
   });
 });
 

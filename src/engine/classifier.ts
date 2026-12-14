@@ -1,4 +1,4 @@
-import { Chess } from 'chess.js';
+import { Chess, type Color, type PieceSymbol, type Square } from 'chess.js';
 
 export type MoveClassification =
   | 'book'
@@ -63,9 +63,11 @@ const PIECE_VALUES: Record<string, number> = {
   k: 0,
 };
 
+const SEE_KING_VALUE = 100;
+
 /**
  * Convert a White-perspective EngineScore into White's expected Win% (0..100).
- * Uses the standard Lichess/Chess.com logistic expected-points curve.
+ * Matches the Chess.com / Lichess logistic expected-points curve.
  */
 export function scoreToWinPercent(score: EngineScore): number {
   if (score.type === 'mate') {
@@ -88,7 +90,24 @@ export function formatScoreDisplay(score: EngineScore): string {
 }
 
 /**
- * Compute material balance for the side that just moved (positive = mover ahead in material).
+ * Count total non-pawn, non-king material on the board (used to detect endgame phase).
+ */
+export function getTotalMinorMajorMaterial(fen: string): number {
+  const chess = new Chess(fen);
+  let total = 0;
+  for (const row of chess.board()) {
+    for (const sq of row) {
+      if (!sq) continue;
+      if (sq.type !== 'p' && sq.type !== 'k') {
+        total += PIECE_VALUES[sq.type] ?? 0;
+      }
+    }
+  }
+  return total;
+}
+
+/**
+ * Compute material balance for `color` (positive = ahead in material).
  */
 function getMaterialBalance(fen: string, color: 'w' | 'b'): number {
   const chess = new Chess(fen);
@@ -103,37 +122,161 @@ function getMaterialBalance(fen: string, color: 'w' | 'b'): number {
   return balance;
 }
 
+function getSeeValue(type: PieceSymbol): number {
+  return type === 'k' ? SEE_KING_VALUE : (PIECE_VALUES[type] ?? 0);
+}
+
 /**
- * Heuristic check for Brilliant (!!):
- * - Played move is top-ranked (or tiny win% loss <= 2.5%)
- * - Position is not already completely lost (< 25% win%) or overwhelmingly won (> 92%)
- * - The move sacrifices material (material balance drops >= 1 compared to before) or leaves a piece hanging safely
+ * Estimate Static Exchange Evaluation (SEE) from the perspective of the piece's owner
+ * sitting on `targetSquare` if the opponent initiates captures on that square.
+ * Returns <= -2 when the opponent can win at least 2 points of material on `targetSquare`.
+ */
+function estimateOwnerSeeAfterOpponentCapture(
+  fen: string,
+  targetSquare: Square,
+  ownerColor: Color,
+): number {
+  const sim = new Chess(fen);
+  const targetPiece = sim.get(targetSquare);
+  if (!targetPiece || targetPiece.color !== ownerColor) return 0;
+
+  // Force turn to the side that wants to capture on targetSquare
+  const opponentColor: Color = ownerColor === 'w' ? 'b' : 'w';
+  if (sim.turn() !== opponentColor) {
+    const parts = fen.split(' ');
+    parts[1] = opponentColor;
+    parts[3] = '-';
+    try {
+      sim.load(parts.join(' '));
+    } catch {
+      return 0;
+    }
+  }
+
+  // Track net material swing for ownerColor along the single-square capture sequence
+  const gains: number[] = [];
+  let currentPieceValue = getSeeValue(targetPiece.type);
+  let sideToCapture: Color = opponentColor;
+  let ownerDelta = 0;
+
+  for (let depth = 0; depth < 8; depth++) {
+    const legal = sim
+      .moves({ verbose: true })
+      .filter((m) => m.to === targetSquare);
+    if (legal.length === 0) break;
+
+    // Pick least valuable attacker
+    legal.sort((a, b) => getSeeValue(a.piece) - getSeeValue(b.piece));
+    const bestCap = legal[0];
+
+    // Don't sacrifice a king if the square is still defended, unless forced
+    if (bestCap.piece === 'k') {
+      const moved = sim.move({ from: bestCap.from, to: bestCap.to, promotion: bestCap.promotion });
+      if (!moved) break;
+      if (sideToCapture === ownerColor) ownerDelta += currentPieceValue;
+      else ownerDelta -= currentPieceValue;
+      gains.push(ownerDelta);
+      break;
+    }
+
+    const moved = sim.move({ from: bestCap.from, to: bestCap.to, promotion: bestCap.promotion });
+    if (!moved) break;
+
+    if (sideToCapture === ownerColor) {
+      ownerDelta += currentPieceValue;
+    } else {
+      ownerDelta -= currentPieceValue;
+    }
+    gains.push(ownerDelta);
+
+    currentPieceValue = moved.promotion ? getSeeValue(moved.promotion) : getSeeValue(moved.piece);
+    sideToCapture = sideToCapture === 'w' ? 'b' : 'w';
+  }
+
+  if (gains.length === 0) return 0;
+
+  // Minimax backwards: opponent stops when continuing helps owner, owner stops when continuing hurts owner
+  let bestForNext = gains[gains.length - 1];
+  for (let i = gains.length - 2; i >= 0; i--) {
+    const isOwnerChoice = i % 2 === 1;
+    bestForNext = isOwnerChoice
+      ? Math.max(gains[i], bestForNext)
+      : Math.min(gains[i], bestForNext);
+  }
+  return bestForNext;
+}
+
+/**
+ * Strict Chess.com-style Brilliant (!!) detector:
+ * - Never triggers on book moves, forced moves (<3 legal moves), or already-winning positions (>84% win%).
+ * - Must be essentially the engine's #1 choice (winLoss <= 1.0%) and leave mover >= 47% win%.
+ * - Must genuinely sacrifice >= 2 points of material on the destination square (or a newly exposed piece >= 3)
+ *   verified via Static Exchange Evaluation (SEE), so normal trades & already-defended pieces never trigger it.
  */
 function isBrilliantSacrifice(
   fenBefore: string,
   fenAfter: string,
   moverColor: 'w' | 'b',
+  playedUci: string,
+  isEngineBest: boolean,
   moverWinBefore: number,
   moverWinAfter: number,
   winLoss: number,
 ): boolean {
-  if (winLoss > 2.5) return false;
-  if (moverWinBefore < 25 || moverWinBefore > 92) return false;
-  if (moverWinAfter < 45) return false;
+  if (!isEngineBest && winLoss > 1.0) return false;
+  if (winLoss > 1.0) return false;
+  if (moverWinBefore < 20 || moverWinBefore > 84) return false;
+  if (moverWinAfter < 47) return false;
+
+  const chessBefore = new Chess(fenBefore);
+  const legalCount = chessBefore.moves().length;
+  if (legalCount < 3) return false;
+
+  const toSq = playedUci.slice(2, 4) as Square;
+  const chessAfter = new Chess(fenAfter);
+  if (chessAfter.isCheckmate()) return false;
 
   const matBefore = getMaterialBalance(fenBefore, moverColor);
   const matAfter = getMaterialBalance(fenAfter, moverColor);
-  // Immediate sacrifice (captured less than given up, or moved into capture)
-  if (matAfter < matBefore) return true;
+  const gainOnMove = matAfter - matBefore;
 
-  // Check if a non-pawn piece was placed en prise to an opponent piece
-  const chessAfter = new Chess(fenAfter);
-  const moves = chessAfter.moves({ verbose: true });
-  for (const m of moves) {
-    if (m.captured && PIECE_VALUES[m.captured] >= 3) {
+  // 1. Did the moved piece itself enter a net material sacrifice (>= 2 points down relative to before the move)?
+  const movedPieceAfter = chessAfter.get(toSq);
+  if (movedPieceAfter && movedPieceAfter.color === moverColor && movedPieceAfter.type !== 'p') {
+    const see = estimateOwnerSeeAfterOpponentCapture(fenAfter, toSq, moverColor);
+    if (gainOnMove + see <= -2) {
       return true;
     }
   }
+
+  // 2. Did the move newly leave another valuable friendly piece (>= 3) hanging for net >= 2 loss?
+  const boardAfter = chessAfter.board();
+  for (const row of boardAfter) {
+    for (const cell of row) {
+      if (!cell || cell.color !== moverColor) continue;
+      if (PIECE_VALUES[cell.type] < 3) continue;
+      if (cell.square === toSq) continue;
+
+      const seeAfter = estimateOwnerSeeAfterOpponentCapture(fenAfter, cell.square, moverColor);
+      if (gainOnMove + seeAfter <= -2) {
+        // Only count as a sacrifice if it wasn't already losing by the same amount before
+        const pieceBefore = chessBefore.get(cell.square);
+        const seeBefore =
+          pieceBefore && pieceBefore.color === moverColor
+            ? estimateOwnerSeeAfterOpponentCapture(fenBefore, cell.square, moverColor)
+            : 0;
+        if (seeAfter < seeBefore - 1) {
+          return true;
+        }
+      }
+    }
+  }
+
+  // 3. Immediate material drop where mover already gave up >= 2 points (e.g. desperado/recapture)
+  if (gainOnMove <= -2) {
+    return true;
+  }
+
   return false;
 }
 
@@ -160,11 +303,14 @@ export function classifyMove(input: MoveEvalInput): MoveEvalResult {
 
   const moverWinBefore = moverColor === 'w' ? whiteWinBefore : 100 - whiteWinBefore;
   const moverWinAfter = moverColor === 'w' ? whiteWinAfter : 100 - whiteWinAfter;
-  const winPercentLoss = Math.max(0, Math.round((moverWinBefore - moverWinAfter) * 100) / 100);
 
   const bestMoveUci = topLineBefore?.pvUci[0] ?? input.playedUci;
   const bestMoveSan = topLineBefore?.pvSan[0] ?? input.playedSan;
   const isEngineBest = bestMoveUci === input.playedUci;
+
+  // Never penalize #1 engine move or book move for depth horizon noise between fenBefore and fenAfter
+  const rawWinLoss = Math.max(0, Math.round((moverWinBefore - moverWinAfter) * 100) / 100);
+  const winPercentLoss = input.isBook || isEngineBest ? 0 : rawWinLoss;
 
   let classification: MoveClassification;
 
@@ -175,6 +321,8 @@ export function classifyMove(input: MoveEvalInput): MoveEvalResult {
       input.fenBefore,
       input.fenAfter,
       moverColor,
+      input.playedUci,
+      isEngineBest,
       moverWinBefore,
       moverWinAfter,
       winPercentLoss,
@@ -183,24 +331,24 @@ export function classifyMove(input: MoveEvalInput): MoveEvalResult {
     classification = 'brilliant';
   } else if (
     isEngineBest &&
+    moverWinBefore <= 88 &&
     secondLineBefore &&
     (() => {
       const secondMoverWin =
         moverColor === 'w' ? secondLineBefore.winPercentWhite : 100 - secondLineBefore.winPercentWhite;
-      return moverWinBefore - secondMoverWin >= 12 && moverWinAfter >= 45;
+      return moverWinBefore - secondMoverWin >= 14 && moverWinAfter >= 46;
     })()
   ) {
-    // Only move that holds or secures the advantage
     classification = 'great';
-  } else if (isEngineBest || winPercentLoss <= 1.8) {
+  } else if (isEngineBest || winPercentLoss <= 1.2) {
     classification = 'best';
-  } else if (winPercentLoss <= 4.5) {
+  } else if (winPercentLoss <= 3.0) {
     classification = 'excellent';
-  } else if (winPercentLoss <= 8.5) {
+  } else if (winPercentLoss <= 6.5) {
     classification = 'good';
-  } else if (winPercentLoss <= 15) {
+  } else if (winPercentLoss <= 12.5) {
     classification = 'inaccuracy';
-  } else if (winPercentLoss <= 25) {
+  } else if (winPercentLoss <= 22.0) {
     classification = 'mistake';
   } else {
     classification = 'blunder';
@@ -225,17 +373,88 @@ export function classifyMove(input: MoveEvalInput): MoveEvalResult {
   };
 }
 
+export function moveLossToAccuracy(winPercentLoss: number): number {
+  const loss = Math.max(0, winPercentLoss);
+  if (loss <= 0.4) return 100;
+  const acc = 103.1668 * Math.exp(-0.04354 * loss) - 3.1669;
+  return Math.max(0, Math.min(100, acc));
+}
+
 /**
- * Compute overall accuracy percentage (0..100) from an array of per-move winPercentLoss values.
+ * Compute Chess.com / Lichess CAPS-style accuracy percentage (0..100)
+ * combining volatility-weighted mean and harmonic mean across moves.
  */
-export function computeAccuracyPercent(winLosses: number[]): number {
+export function computeAccuracyPercent(
+  winLosses: number[],
+  moverWinPercentsBefore?: number[],
+): number {
   if (winLosses.length === 0) return 100;
-  const scores = winLosses.map((loss) => {
-    const acc = 103.1668 * Math.exp(-0.04354 * Math.max(0, loss)) - 3.1669;
-    return Math.max(0, Math.min(100, acc));
-  });
-  const avg = scores.reduce((a, b) => a + b, 0) / scores.length;
-  return Math.round(avg * 10) / 10;
+
+  const accuracies = winLosses.map(moveLossToAccuracy);
+  const n = accuracies.length;
+
+  // Harmonic mean gives proper weight to blunders without letting 15 trivial moves hide them
+  const harmonicSum = accuracies.reduce((sum, acc) => sum + 1 / Math.max(2, acc), 0);
+  const harmonicMean = n / harmonicSum;
+
+  // Volatility-weighted mean when win% history is available
+  let weightedMean: number;
+  if (moverWinPercentsBefore && moverWinPercentsBefore.length === n && n >= 3) {
+    const windowSize = Math.min(Math.max(2, Math.round(n / 8)), 8);
+    let weightSum = 0;
+    let accWeightedSum = 0;
+
+    for (let i = 0; i < n; i++) {
+      const start = Math.max(0, i - Math.floor(windowSize / 2));
+      const end = Math.min(n, start + windowSize);
+      const slice = moverWinPercentsBefore.slice(start, end);
+      const mean = slice.reduce((a, b) => a + b, 0) / slice.length;
+      const variance = slice.reduce((a, b) => a + (b - mean) ** 2, 0) / slice.length;
+      const stdDev = Math.sqrt(variance);
+      const weight = Math.max(0.5, Math.min(12, stdDev));
+      weightSum += weight;
+      accWeightedSum += accuracies[i] * weight;
+    }
+    weightedMean = weightSum > 0 ? accWeightedSum / weightSum : accuracies.reduce((a, b) => a + b, 0) / n;
+  } else {
+    weightedMean = accuracies.reduce((a, b) => a + b, 0) / n;
+  }
+
+  const combined = (weightedMean + harmonicMean) / 2;
+  return Math.round(Math.max(0, Math.min(100, combined)) * 10) / 10;
+}
+
+/**
+ * Estimate Chess.com-style Projected Game Rating (Performance Elo) from accuracy and optional game ratings.
+ */
+export function computeProjectedRating(params: {
+  accuracy: number;
+  playerRating?: number;
+  opponentRating?: number;
+  result?: 'win' | 'loss' | 'draw';
+}): number {
+  const acc = Math.max(0, Math.min(100, params.accuracy));
+  // Smooth curve mapping 45%->400, 65%->900, 75%->1300, 83%->1700, 90%->2100, 96%->2500, 99%->2750
+  const accBaseline = Math.max(150, Math.min(2900, 150 + 2650 * Math.pow(acc / 100, 3.15)));
+
+  const hasRatings =
+    (params.playerRating && params.playerRating > 0) ||
+    (params.opponentRating && params.opponentRating > 0);
+
+  let raw: number;
+  if (hasRatings) {
+    const opp = params.opponentRating && params.opponentRating > 0 ? params.opponentRating : params.playerRating!;
+    const self = params.playerRating && params.playerRating > 0 ? params.playerRating : opp;
+    const poolAnchor = (self + opp) / 2;
+    const resultAdj = params.result === 'win' ? 60 : params.result === 'loss' ? -60 : 0;
+    // Blend pool anchor (45%) with intrinsic accuracy performance (55%)
+    raw = poolAnchor * 0.45 + accBaseline * 0.55 + resultAdj;
+  } else {
+    raw = accBaseline;
+  }
+
+  const clamped = Math.max(100, Math.min(3200, raw));
+  return Math.round(clamped / 50) * 50;
 }
 
 /**
@@ -257,7 +476,7 @@ export function selectMoveForSkill(
     return topUci;
   }
 
-  // Spot forced mates appropriate for strength level (mate-in-1 at Beginner, <=2 at Casual, any at Intermediate+)
+  // Spot forced mates appropriate for strength level
   const isTopWinningMate =
     top.score.type === 'mate' &&
     ((turn === 'w' && top.score.value > 0) || (turn === 'b' && top.score.value < 0));
@@ -282,7 +501,6 @@ export function selectMoveForSkill(
             ? { minLoss: 0.3, maxWinLoss: 5.5, bestProb: 0.55, targetLoss: 2.6 }
             : { minLoss: 0, maxWinLoss: 2.8, bestProb: 0.78, targetLoss: 1.1 };
 
-  // Keep only candidates that don't allow mate against us (when #1 doesn't) and stay within maxWinLoss
   const isLosingMate = (l: EngineLine) =>
     l.score.type === 'mate' &&
     ((turn === 'w' && l.score.value < 0) || (turn === 'b' && l.score.value > 0));
@@ -302,7 +520,6 @@ export function selectMoveForSkill(
   );
   const pool = spreadAlternates.length > 0 ? spreadAlternates : safeAlternates;
 
-  // Weight pool toward the skill's target Win% loss
   const weights = pool.map((l) => {
     const loss = Math.max(0, topWin - moverWin(l));
     const dist = Math.abs(loss - profile.targetLoss);

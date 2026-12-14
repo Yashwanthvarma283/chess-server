@@ -380,16 +380,25 @@ app.post('/api/engine/best-move', async (req, res) => {
 
 app.post('/api/engine/review-game', async (req, res) => {
   try {
-    const { moves, depth, startFen } = req.body as {
+    const { moves, depth, startFen, whiteRating, blackRating, result } = req.body as {
       moves?: string[];
       depth?: number;
       startFen?: string;
+      whiteRating?: number;
+      blackRating?: number;
+      result?: '1-0' | '0-1' | '1/2-1/2';
     };
     if (!Array.isArray(moves) || moves.length === 0) {
       res.status(400).json({ error: 'moves array is required' });
       return;
     }
-    const review = await stockfishService.reviewGame(moves, { depth, startFen });
+    const review = await stockfishService.reviewGame(moves, {
+      depth,
+      startFen,
+      whiteRating,
+      blackRating,
+      result,
+    });
     res.json(review);
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Game review failed' });

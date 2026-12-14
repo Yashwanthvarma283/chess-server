@@ -6,11 +6,14 @@ import { Chess } from 'chess.js';
 import {
   classifyMove,
   computeAccuracyPercent,
+  computeProjectedRating,
   formatScoreDisplay,
+  getTotalMinorMajorMaterial,
   scoreToWinPercent,
   selectMoveForSkill,
   type EngineLine,
   type EngineScore,
+  type MoveClassification,
   type MoveEvalResult,
 } from './classifier.js';
 
@@ -36,10 +39,35 @@ export interface GameReviewMove extends MoveEvalResult {
   fenAfter: string;
 }
 
+export type GamePhaseGrade = 'brilliant' | 'great' | 'best' | 'good' | 'inaccuracy' | 'mistake' | 'blunder';
+
+export interface PhasePerformance {
+  present: boolean;
+  startPly?: number;
+  endPly?: number;
+  whiteAccuracy?: number;
+  blackAccuracy?: number;
+  whiteGrade?: GamePhaseGrade;
+  blackGrade?: GamePhaseGrade;
+}
+
 export interface GameReviewResult {
-  moves: GameReviewMove[];
+  moves: Array<
+    GameReviewMove & {
+      phase: 'opening' | 'middlegame' | 'endgame';
+    }
+  >;
   whiteAccuracy: number;
   blackAccuracy: number;
+  projectedRating: {
+    white: number;
+    black: number;
+  };
+  phases: {
+    opening: PhasePerformance;
+    middlegame: PhasePerformance;
+    endgame: PhasePerformance;
+  };
   summary: {
     white: Record<string, number>;
     black: Record<string, number>;
@@ -249,6 +277,7 @@ class StockfishService {
             const pvMatch = line.match(/\bpv (.+)$/);
             // Ignore upperbound/lowerbound partial lines when exact scores exist
             if (!scoreMatch || !pvMatch) return;
+            if (line.includes('upperbound') || line.includes('lowerbound')) return;
 
             const d = depthMatch ? Number(depthMatch[1]) : 0;
             highestDepth = Math.max(highestDepth, d);
@@ -396,11 +425,25 @@ class StockfishService {
 
   public async reviewGame(
     movesInput: string[],
-    opts?: { depth?: number; startFen?: string },
+    opts?: {
+      depth?: number;
+      startFen?: string;
+      whiteRating?: number;
+      blackRating?: number;
+      result?: '1-0' | '0-1' | '1/2-1/2';
+    },
   ): Promise<GameReviewResult> {
-    const depth = Math.max(8, Math.min(16, opts?.depth ?? 12));
+    const depth = Math.max(8, Math.min(16, opts?.depth ?? 13));
     const chess = new Chess(opts?.startFen);
-    const fens: { fenBefore: string; fenAfter: string; san: string; uci: string; color: 'w' | 'b'; ply: number }[] = [];
+    const fens: {
+      fenBefore: string;
+      fenAfter: string;
+      san: string;
+      uci: string;
+      color: 'w' | 'b';
+      ply: number;
+      materialAfter: number;
+    }[] = [];
 
     for (let i = 0; i < movesInput.length; i++) {
       const fenBefore = chess.fen();
@@ -411,17 +454,19 @@ class StockfishService {
       if (!m) {
         throw new Error(`Invalid move at ply ${i + 1}: ${raw}`);
       }
+      const fenAfter = chess.fen();
       fens.push({
         fenBefore,
-        fenAfter: chess.fen(),
+        fenAfter,
         san: m.san,
         uci: `${m.from}${m.to}${m.promotion ?? ''}`,
         color: m.color,
         ply: i + 1,
+        materialAfter: getTotalMinorMajorMaterial(fenAfter),
       });
     }
 
-    // Analyze each unique position once (N + 1 analyses instead of 2N)
+    // Analyze each unique position once (N + 1 analyses)
     const analyses: PositionAnalysis[] = [];
     if (fens.length > 0) {
       analyses.push(await this.analyzePosition(fens[0].fenBefore, { depth, multiPV: 3 }));
@@ -430,18 +475,59 @@ class StockfishService {
       }
     }
 
-    const reviewMoves: GameReviewMove[] = [];
+    const reviewMoves: Array<GameReviewMove & { phase: 'opening' | 'middlegame' | 'endgame' }> = [];
     const whiteLosses: number[] = [];
     const blackLosses: number[] = [];
+    const whiteWinsBefore: number[] = [];
+    const blackWinsBefore: number[] = [];
+
+    const emptyCounts = (): Record<MoveClassification, number> => ({
+      book: 0,
+      brilliant: 0,
+      great: 0,
+      best: 0,
+      excellent: 0,
+      good: 0,
+      inaccuracy: 0,
+      mistake: 0,
+      blunder: 0,
+    });
     const summary = {
-      white: {} as Record<string, number>,
-      black: {} as Record<string, number>,
+      white: emptyCounts() as Record<string, number>,
+      black: emptyCounts() as Record<string, number>,
     };
+
+    const gradeFromPhase = (acc: number, blunders: number, mistakes: number): GamePhaseGrade => {
+      if (blunders >= 2 || acc < 50) return 'blunder';
+      if (blunders >= 1 || mistakes >= 2 || acc < 66) return 'mistake';
+      if (mistakes >= 1 || acc < 78) return 'inaccuracy';
+      if (acc >= 96) return 'great';
+      if (acc >= 89) return 'best';
+      return 'good';
+    };
+
+    let enteredEndgame = false;
+    let enteredMiddlegame = false;
 
     for (let i = 0; i < fens.length; i++) {
       const step = fens[i];
       const before = analyses[i];
       const after = analyses[i + 1];
+
+      const whiteWinBefore = before.winPercentWhite;
+      const whiteWinAfter = after.winPercentWhite;
+      const moverWinBefore = step.color === 'w' ? whiteWinBefore : 100 - whiteWinBefore;
+      const moverWinAfter = step.color === 'w' ? whiteWinAfter : 100 - whiteWinAfter;
+      const approxLoss = Math.max(0, moverWinBefore - moverWinAfter);
+
+      // Recognize early opening theory book moves cleanly (<= 8 plies, balanced position, tiny win loss)
+      const isBook =
+        i < 8 &&
+        !enteredMiddlegame &&
+        after.winPercentWhite >= 42 &&
+        after.winPercentWhite <= 58 &&
+        (before.lines[0]?.pvUci[0] === step.uci || approxLoss <= 1.2);
+
       const classified = classifyMove({
         fenBefore: step.fenBefore,
         fenAfter: step.fenAfter,
@@ -449,16 +535,30 @@ class StockfishService {
         playedSan: step.san,
         linesBefore: before.lines,
         linesAfter: after.lines,
-        isBook: i < 6 && before.lines[0]?.pvUci[0] === step.uci && after.winPercentWhite >= 44 && after.winPercentWhite <= 56,
+        isBook,
       });
+
+      if (!enteredEndgame && step.materialAfter <= 26) {
+        enteredEndgame = true;
+      }
+      if (!enteredMiddlegame && (step.ply > 16 || step.materialAfter <= 52)) {
+        enteredMiddlegame = true;
+      }
+      const phase: 'opening' | 'middlegame' | 'endgame' = enteredEndgame
+        ? 'endgame'
+        : enteredMiddlegame
+          ? 'middlegame'
+          : 'opening';
 
       const sideKey = step.color === 'w' ? 'white' : 'black';
       summary[sideKey][classified.classification] = (summary[sideKey][classified.classification] ?? 0) + 1;
 
       if (step.color === 'w') {
         whiteLosses.push(classified.winPercentLoss);
+        whiteWinsBefore.push(moverWinBefore);
       } else {
         blackLosses.push(classified.winPercentLoss);
+        blackWinsBefore.push(moverWinBefore);
       }
 
       reviewMoves.push({
@@ -468,13 +568,71 @@ class StockfishService {
         color: step.color,
         fenBefore: step.fenBefore,
         fenAfter: step.fenAfter,
+        phase,
       });
     }
 
+    const whiteAccuracy = computeAccuracyPercent(whiteLosses, whiteWinsBefore);
+    const blackAccuracy = computeAccuracyPercent(blackLosses, blackWinsBefore);
+
+    const buildPhaseStats = (phaseName: 'opening' | 'middlegame' | 'endgame'): PhasePerformance => {
+      const pMoves = reviewMoves.filter((m) => m.phase === phaseName);
+      if (pMoves.length === 0) return { present: false };
+
+      const wMoves = pMoves.filter((m) => m.color === 'w');
+      const bMoves = pMoves.filter((m) => m.color === 'b');
+      const wAcc = computeAccuracyPercent(
+        wMoves.map((m) => m.winPercentLoss),
+        wMoves.map((m) => m.winPercentBefore),
+      );
+      const bAcc = computeAccuracyPercent(
+        bMoves.map((m) => m.winPercentLoss),
+        bMoves.map((m) => 100 - m.winPercentBefore),
+      );
+      const wBlunders = wMoves.filter((m) => m.classification === 'blunder').length;
+      const wMistakes = wMoves.filter((m) => m.classification === 'mistake').length;
+      const bBlunders = bMoves.filter((m) => m.classification === 'blunder').length;
+      const bMistakes = bMoves.filter((m) => m.classification === 'mistake').length;
+
+      return {
+        present: true,
+        startPly: pMoves[0].ply,
+        endPly: pMoves[pMoves.length - 1].ply,
+        whiteAccuracy: wAcc,
+        blackAccuracy: bAcc,
+        whiteGrade: gradeFromPhase(wAcc, wBlunders, wMistakes),
+        blackGrade: gradeFromPhase(bAcc, bBlunders, bMistakes),
+      };
+    };
+
+    const whiteResult =
+      opts?.result === '1-0' ? 'win' : opts?.result === '0-1' ? 'loss' : opts?.result === '1/2-1/2' ? 'draw' : undefined;
+    const blackResult =
+      opts?.result === '0-1' ? 'win' : opts?.result === '1-0' ? 'loss' : opts?.result === '1/2-1/2' ? 'draw' : undefined;
+
     return {
       moves: reviewMoves,
-      whiteAccuracy: computeAccuracyPercent(whiteLosses),
-      blackAccuracy: computeAccuracyPercent(blackLosses),
+      whiteAccuracy,
+      blackAccuracy,
+      projectedRating: {
+        white: computeProjectedRating({
+          accuracy: whiteAccuracy,
+          playerRating: opts?.whiteRating,
+          opponentRating: opts?.blackRating,
+          result: whiteResult,
+        }),
+        black: computeProjectedRating({
+          accuracy: blackAccuracy,
+          playerRating: opts?.blackRating,
+          opponentRating: opts?.whiteRating,
+          result: blackResult,
+        }),
+      },
+      phases: {
+        opening: buildPhaseStats('opening'),
+        middlegame: buildPhaseStats('middlegame'),
+        endgame: buildPhaseStats('endgame'),
+      },
       summary,
     };
   }
