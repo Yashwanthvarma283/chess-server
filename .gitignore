@@ -2,6 +2,7 @@ node_modules/
 dist/
 .env
 bin/
+data/
 *.tsbuildinfo
 *.log
 .DS_Store

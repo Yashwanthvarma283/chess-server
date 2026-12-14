@@ -35,6 +35,29 @@ export interface CoachPositionContext {
     evalDisplay: string;
     pvSan: string[];
   }>;
+  gameReview?: {
+    whitePlayer?: string;
+    blackPlayer?: string;
+    result?: string;
+    openingName?: string;
+    whiteAccuracy: number;
+    blackAccuracy: number;
+    summary: {
+      white: Record<string, number>;
+      black: Record<string, number>;
+    };
+    keyMoments: Array<{
+      ply: number;
+      moveNumber: number;
+      color: 'w' | 'b';
+      moveSan: string;
+      classification: string;
+      evalBefore: string;
+      evalAfter: string;
+      bestMoveSan: string;
+      winPercentLoss: number;
+    }>;
+  };
 }
 
 export interface CoachMessage {
@@ -105,6 +128,28 @@ Session Commands: ${
         }`
       : '';
 
+  const reviewBlock = ctx.gameReview
+    ? `\n=== FULL GAME STOCKFISH REVIEW ===
+Players: ${ctx.gameReview.whitePlayer || 'White'} vs ${ctx.gameReview.blackPlayer || 'Black'}${
+        ctx.gameReview.result ? ` | Result: ${ctx.gameReview.result}` : ''
+      }${ctx.gameReview.openingName ? ` | Opening: ${ctx.gameReview.openingName}` : ''}
+Accuracy: White ${ctx.gameReview.whiteAccuracy}% | Black ${ctx.gameReview.blackAccuracy}%
+White Move Counts: ${JSON.stringify(ctx.gameReview.summary.white)}
+Black Move Counts: ${JSON.stringify(ctx.gameReview.summary.black)}
+Key Turning Points & Critical Moves:
+${
+  ctx.gameReview.keyMoments.length > 0
+    ? ctx.gameReview.keyMoments
+        .slice(0, 14)
+        .map(
+          (m) =>
+            `  ${m.moveNumber}.${m.color === 'b' ? '..' : ''} ${m.moveSan} (${m.classification.toUpperCase()}, ${m.evalBefore} -> ${m.evalAfter}, Best: ${m.bestMoveSan})`,
+        )
+        .join('\n')
+    : '  (Clean game with no major inaccuracies or blunders)'
+}`
+    : '';
+
   const contextBlock = `=== BOARD CONTEXT ===
 Mode: ${ctx.mode}${ctx.isEditor ? ' (Board Editor)' : ''} | Side to Move: ${sideToMove}
 User Plays: ${mySideLabel} (GREEN lines = ${mySideLabel} control) | Opponent: ${oppSideLabel} (RED lines = ${oppSideLabel} control)
@@ -114,7 +159,7 @@ Legal Moves (${sideToMove}): ${legalStr}${oppLegalStr}
 Opening: ${openingStr}
 Last Move: ${lastMoveStr}
 Top Engine Lines:
-${linesStr}${sessionBlock}`;
+${linesStr}${sessionBlock}${reviewBlock}`;
 
   if (isAutoMoveFeedback) {
     return `You are a concise Chess Coach. Give ultra-concise, accurate feedback grounded strictly in the board and engine lines below.
@@ -197,7 +242,7 @@ export async function streamCoachChat(
           contents,
           generationConfig: {
             temperature: isAutoMoveFeedback ? 0.2 : 0.45,
-            maxOutputTokens: isAutoMoveFeedback ? 200 : 700,
+            maxOutputTokens: isAutoMoveFeedback ? 200 : context.gameReview ? 900 : 700,
           },
         }),
       });
