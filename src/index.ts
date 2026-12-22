@@ -8,6 +8,18 @@ import { fileURLToPath } from 'node:url';
 import { Server as SocketIOServer } from 'socket.io';
 import { stockfishService } from './engine/stockfishService.js';
 import { streamCoachChat, type CoachMessage, type CoachPositionContext } from './ai/coachService.js';
+import { getGeminiModelList } from './ai/geminiClient.js';
+import {
+  BoardNotFoundError,
+  InvalidBoardInputError,
+  scanBoardImage,
+  type ScanBoardInput,
+} from './ai/boardScannerService.js';
+import {
+  InsufficientGamesError,
+  generateScoutingReport,
+} from './ai/scoutingService.js';
+import { generateDrillHint, validateDrillHintInput } from './ai/drillHintService.js';
 import { roomManager, type TimeControl } from './multiplayer/roomManager.js';
 import {
   authenticateWithGoogle,
@@ -47,10 +59,20 @@ app.use(
     credentials: true,
   }),
 );
-app.use(express.json({ limit: '2mb' }));
+const json2mb = express.json({ limit: '2mb' });
+const json12mb = express.json({ limit: '12mb' });
+app.use((req, res, next) => {
+  // Let /api/ai/scan-board parse larger multimodal payloads via its route-specific 12mb parser
+  if (req.path === '/api/ai/scan-board') {
+    next();
+    return;
+  }
+  json2mb(req, res, next);
+});
 
 app.get('/api/health', async (_req, res) => {
   const sfOk = await stockfishService.warmup();
+  const models = getGeminiModelList();
   res.json({
     ok: true,
     stockfish: {
@@ -59,7 +81,8 @@ app.get('/api/health', async (_req, res) => {
     },
     ai: {
       configured: Boolean(process.env.GEMINI_API_KEY),
-      primaryModel: process.env.GEMINI_MODEL || 'gemini-4-hydrogen',
+      primaryModel: models[0] || 'gemini-helium',
+      fallbackModels: models,
     },
     auth: {
       googleConfigured: Boolean(getConfiguredGoogleClientId()),
@@ -441,6 +464,77 @@ app.post('/api/coach/chat', async (req, res) => {
     });
   } finally {
     res.end();
+  }
+});
+
+// --- Gemini Helium AI Upgrades: Board Scanner, Scouting Report, Drill Hints ---
+
+app.post('/api/ai/scan-board', json12mb, async (req, res) => {
+  try {
+    const body = req.body as Partial<ScanBoardInput> | undefined;
+    const result = await scanBoardImage({
+      imageBase64: body?.imageBase64 ?? '',
+      mimeType: body?.mimeType as ScanBoardInput['mimeType'],
+      orientationHint: body?.orientationHint,
+      turnHint: body?.turnHint,
+    });
+    res.json(result);
+  } catch (err) {
+    if (err instanceof InvalidBoardInputError) {
+      res.status(400).json({ error: err.message });
+      return;
+    }
+    if (err instanceof BoardNotFoundError) {
+      res.status(422).json({ error: err.message });
+      return;
+    }
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Board scanning failed',
+    });
+  }
+});
+
+app.get('/api/ai/scouting-report', requireAuth, async (req, res) => {
+  try {
+    const stored = await userStore.getUserScoutingReport(req.authUser!.id);
+    res.json({ scouting: stored });
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Failed to load scouting report',
+    });
+  }
+});
+
+app.post('/api/ai/scouting-report', requireAuth, async (req, res) => {
+  try {
+    const { games } = await userStore.getUserGames(req.authUser!.id);
+    const stored = await generateScoutingReport(games);
+    await userStore.saveUserScoutingReport(req.authUser!.id, stored);
+    res.json({ scouting: stored });
+  } catch (err) {
+    if (err instanceof InsufficientGamesError) {
+      res.status(400).json({ error: err.message });
+      return;
+    }
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Failed to generate scouting report',
+    });
+  }
+});
+
+app.post('/api/ai/drill-hint', async (req, res) => {
+  try {
+    const input = validateDrillHintInput(req.body);
+    const result = await generateDrillHint(input);
+    res.json(result);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to generate drill hint';
+    const isClientError =
+      msg.includes('required') ||
+      msg.includes('Invalid') ||
+      msg.includes('hintLevel') ||
+      msg.includes('JSON object');
+    res.status(isClientError ? 400 : 500).json({ error: msg });
   }
 });
 

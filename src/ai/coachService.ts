@@ -1,3 +1,14 @@
+import {
+  buildGenerationConfigForModel,
+  extractVisibleTextFromParts,
+  getGeminiModelList,
+  isThinkingConfigRejection,
+  normalizeThinkingLevelForModel,
+  resolveThinkingLevel,
+  supportsThinkingLevel,
+  type ThinkingLevel,
+} from './geminiClient.js';
+
 export interface CoachPositionContext {
   mode: 'learn' | 'practice' | 'sandbox' | 'review' | 'multiplayer';
   fen: string;
@@ -74,17 +85,61 @@ export interface CoachMessage {
   content: string;
 }
 
-function getModelList(): string[] {
-  const primary = process.env.GEMINI_MODEL?.trim() || 'gemini-3.5-flash-lite';
-  const fallbacks = (
-    process.env.GEMINI_FALLBACK_MODELS ||
-    'gemini-3.5-flash-lite,gemini-3.5-flash,gemini-3.8-flash,gemini-4-hydrogen'
-  )
-    .split(',')
-    .map((m) => m.trim())
-    .filter(Boolean);
+export function getModelList(): string[] {
+  return getGeminiModelList();
+}
 
-  return Array.from(new Set([primary, ...fallbacks]));
+export function resolveCoachThinkingLevel(
+  context: Pick<CoachPositionContext, 'gameReview'>,
+  isAutoMoveFeedback: boolean,
+): ThinkingLevel {
+  const defaultLevel: ThinkingLevel = context.gameReview
+    ? 'high'
+    : isAutoMoveFeedback
+      ? 'minimal'
+      : 'medium';
+  return resolveThinkingLevel(defaultLevel);
+}
+
+export function resolveCoachMaxOutputTokens(
+  context: Pick<CoachPositionContext, 'gameReview'>,
+  isAutoMoveFeedback: boolean,
+): number {
+  if (context.gameReview) return 8192;
+  if (isAutoMoveFeedback) return 800;
+  return 4096;
+}
+
+/**
+ * Parse complete SSE lines from a Gemini streamGenerateContent response,
+ * emitting only visible text and skipping any `thought: true` reasoning parts.
+ */
+export function parseSseLines(
+  lines: string[],
+  onText: (text: string) => void,
+): string {
+  let emitted = '';
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line.startsWith('data:')) continue;
+    const payload = line.slice(5).trim();
+    if (!payload || payload === '[DONE]') continue;
+
+    try {
+      const parsed = JSON.parse(payload) as {
+        candidates?: Array<{ content?: { parts?: unknown } }>;
+      };
+      const parts = parsed?.candidates?.[0]?.content?.parts;
+      const visible = extractVisibleTextFromParts(parts);
+      if (visible) {
+        emitted += visible;
+        onText(visible);
+      }
+    } catch {
+      // Ignore partial JSON frames
+    }
+  }
+  return emitted;
 }
 
 function buildSystemInstruction(ctx: CoachPositionContext, isAutoMoveFeedback: boolean): string {
@@ -234,18 +289,25 @@ export async function streamCoachChat(
   context: CoachPositionContext,
   messages: CoachMessage[],
   onChunk: (text: string) => void,
-  onMeta?: (meta: { model: string }) => void,
+  onMeta?: (meta: { model: string; thinkingLevel?: ThinkingLevel }) => void,
   isAutoMoveFeedback = false,
-): Promise<{ modelUsed: string; fullText: string }> {
+): Promise<{ modelUsed: string; fullText: string; thinkingLevel: ThinkingLevel }> {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
     throw new Error('GEMINI_API_KEY is not configured in server/.env');
   }
 
   const models = getModelList();
-  const systemInstruction = buildSystemInstruction(context, isAutoMoveFeedback);
+  const isStrictMoveFeedback = isAutoMoveFeedback && !context.gameReview;
+  const thinkingLevel = resolveCoachThinkingLevel(context, isStrictMoveFeedback);
+  const maxOutputTokens = resolveCoachMaxOutputTokens(context, isStrictMoveFeedback);
+  const temperature = isStrictMoveFeedback ? 0.2 : 0.45;
+  const systemInstruction = buildSystemInstruction(context, isStrictMoveFeedback);
 
-  const contents = messages.slice(-8).map((m) => ({
+  // Send only the latest prompt for minimal-thinking auto feedback to avoid
+  // multi-turn thought-signature requirements on gemini-helium.
+  const historySlice = isStrictMoveFeedback ? messages.slice(-1) : messages.slice(-8);
+  const contents = historySlice.map((m) => ({
     role: m.role === 'assistant' ? 'model' : 'user',
     parts: [{ text: m.content }],
   }));
@@ -253,83 +315,87 @@ export async function streamCoachChat(
   let lastError = 'No Gemini models succeeded';
 
   for (const model of models) {
-    try {
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
-      const response = await fetch(url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          systemInstruction: {
-            parts: [{ text: systemInstruction }],
+    const attemptModes: boolean[] = supportsThinkingLevel(model) ? [true, false] : [false];
+
+    for (const includeThinking of attemptModes) {
+      try {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`;
+        const response = await fetch(url, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-goog-api-key': apiKey,
           },
-          contents,
-          generationConfig: {
-            temperature: isAutoMoveFeedback ? 0.2 : 0.45,
-            maxOutputTokens: isAutoMoveFeedback ? 200 : context.gameReview ? 900 : 700,
-          },
-        }),
-      });
+          body: JSON.stringify({
+            systemInstruction: {
+              parts: [{ text: systemInstruction }],
+            },
+            contents,
+            generationConfig: buildGenerationConfigForModel(model, {
+              thinkingLevel,
+              maxOutputTokens,
+              temperature,
+              includeThinking,
+            }),
+          }),
+        });
 
-      if (!response.ok) {
-        const errBody = await response.text().catch(() => '');
-        lastError = `${model} returned ${response.status}: ${errBody.slice(0, 220)}`;
-        // Retry with fallback model on overload, rate-limit, or deprecated/missing model
-        if ([404, 429, 500, 503].includes(response.status)) {
-          continue;
-        }
-        throw new Error(lastError);
-      }
-
-      if (!response.body) {
-        lastError = `${model} returned empty response body`;
-        continue;
-      }
-
-      onMeta?.({ model });
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let sseBuffer = '';
-      let fullText = '';
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        sseBuffer += decoder.decode(value, { stream: true });
-
-        const lines = sseBuffer.split(/\r?\n/);
-        sseBuffer = lines.pop() ?? '';
-
-        for (const rawLine of lines) {
-          const line = rawLine.trim();
-          if (!line.startsWith('data:')) continue;
-          const payload = line.slice(5).trim();
-          if (!payload || payload === '[DONE]') continue;
-
-          try {
-            const parsed = JSON.parse(payload);
-            const parts = parsed?.candidates?.[0]?.content?.parts;
-            if (Array.isArray(parts)) {
-              for (const part of parts) {
-                if (typeof part?.text === 'string' && part.text.length > 0) {
-                  fullText += part.text;
-                  onChunk(part.text);
-                }
-              }
-            }
-          } catch {
-            // Ignore partial JSON frames
+        if (!response.ok) {
+          const errBody = await response.text().catch(() => '');
+          lastError = `${model} returned ${response.status}: ${errBody.slice(0, 220)}`;
+          if (includeThinking && isThinkingConfigRejection(response.status, errBody)) {
+            continue;
           }
+          // Retry with fallback model on overload, rate-limit, or deprecated/missing model
+          if ([404, 429, 500, 503].includes(response.status)) {
+            break;
+          }
+          throw new Error(lastError);
         }
-      }
 
-      if (!fullText) {
-        lastError = `${model} streamed empty text`;
-        continue;
-      }
+        if (!response.body) {
+          lastError = `${model} returned empty response body`;
+          break;
+        }
 
-      return { modelUsed: model, fullText };
-    } catch (err) {
-      lastError = err instanceof Error ? err.message : String(err);
+        const effectiveThinking = includeThinking
+          ? normalizeThinkingLevelForModel(model, thinkingLevel)
+          : thinkingLevel;
+        onMeta?.({ model, thinkingLevel: effectiveThinking });
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let sseBuffer = '';
+        let fullText = '';
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          sseBuffer += decoder.decode(value, { stream: true });
+
+          const lines = sseBuffer.split(/\r?\n/);
+          sseBuffer = lines.pop() ?? '';
+
+          fullText += parseSseLines(lines, onChunk);
+        }
+
+        if (sseBuffer.trim()) {
+          fullText += parseSseLines([sseBuffer], onChunk);
+        }
+
+        if (!fullText) {
+          lastError = `${model} streamed empty text`;
+          break;
+        }
+
+        return { modelUsed: model, fullText, thinkingLevel: effectiveThinking };
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : String(err);
+        if (lastError.includes('returned 400:') && !isThinkingConfigRejection(400, lastError)) {
+          throw new Error(lastError);
+        }
+        break;
+      }
     }
   }
 

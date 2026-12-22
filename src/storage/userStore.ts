@@ -57,6 +57,52 @@ export interface ImportedChessComGame {
   savedReview?: SavedGameReviewSummary;
 }
 
+export interface ScoutingStrength {
+  title: string;
+  evidence: string;
+}
+
+export interface ScoutingWeakness {
+  title: string;
+  severity: 'high' | 'medium' | 'low';
+  pattern: string;
+  exampleGames: string[];
+  fix: string;
+}
+
+export interface ScoutingOpeningStats {
+  bestAsWhite: string[];
+  worstAsWhite: string[];
+  bestAsBlack: string[];
+  worstAsBlack: string[];
+}
+
+export interface ScoutingPlanDay {
+  day: number;
+  title: string;
+  focusArea: string;
+  drillAction: string;
+  minutes: number;
+}
+
+export interface ScoutingReport {
+  headline: string;
+  overallScore: number;
+  strengths: ScoutingStrength[];
+  weaknesses: ScoutingWeakness[];
+  openingStats: ScoutingOpeningStats;
+  timeTroubleInsight: string;
+  sevenDayPlan: ScoutingPlanDay[];
+  recommendedOpeningLessons: string[];
+}
+
+export interface StoredScoutingReport {
+  report: ScoutingReport;
+  generatedAt: number;
+  gamesAnalyzed: number;
+  modelUsed?: string;
+}
+
 export interface UserRecord {
   id: string;
   email: string;
@@ -86,12 +132,14 @@ interface StoreSchema {
   users: UserRecord[];
   importedGamesByUser: Record<string, ImportedChessComGame[]>;
   archivesByUser: Record<string, string[]>;
+  scoutingReportByUser: Record<string, StoredScoutingReport>;
 }
 
 const DEFAULT_STORE: StoreSchema = {
   users: [],
   importedGamesByUser: {},
   archivesByUser: {},
+  scoutingReportByUser: {},
 };
 
 export function toPublicUser(user: UserRecord): PublicUser {
@@ -145,6 +193,10 @@ export class UserStore {
         archivesByUser:
           parsed.archivesByUser && typeof parsed.archivesByUser === 'object'
             ? parsed.archivesByUser
+            : {},
+        scoutingReportByUser:
+          parsed.scoutingReportByUser && typeof parsed.scoutingReportByUser === 'object'
+            ? parsed.scoutingReportByUser
             : {},
       };
     } catch {
@@ -242,6 +294,7 @@ export class UserStore {
     const store = await this.ensureLoaded();
     delete store.importedGamesByUser[userId];
     delete store.archivesByUser[userId];
+    delete store.scoutingReportByUser[userId];
     await this.flush();
   }
 
@@ -258,6 +311,21 @@ export class UserStore {
     games[idx] = { ...games[idx], savedReview: summary };
     await this.flush();
     return games[idx];
+  }
+
+  async getUserScoutingReport(userId: string): Promise<StoredScoutingReport | null> {
+    const store = await this.ensureLoaded();
+    return store.scoutingReportByUser[userId] ?? null;
+  }
+
+  async saveUserScoutingReport(
+    userId: string,
+    stored: StoredScoutingReport,
+  ): Promise<StoredScoutingReport> {
+    const store = await this.ensureLoaded();
+    store.scoutingReportByUser[userId] = stored;
+    await this.flush();
+    return stored;
   }
 }
 
